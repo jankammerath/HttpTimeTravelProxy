@@ -16,14 +16,15 @@ import (
 
 // Configuration constants
 const (
-	TimeTravelDateTime = "19990412"
-	ProxyServerPort    = 8099
+	TimeTravelDateTime = "20020605"
+	ProxyServerPort    = 1080
 	ProxyServerName    = "HttpTimeTravelProxy/0.1"
 	WaybackURL         = "https://web.archive.org/web/"
 )
 
 var (
-	waybackURLRegex = regexp.MustCompile(`https://web\.archive\.org/web/([0-9a-z_]*)/(.*)`)
+	// THIS IS THE FIX: "s?" makes the "s" in https optional, so it matches http and https.
+	waybackURLRegex = regexp.MustCompile(`https?://web\.archive\.org/web/([0-9a-z_]*)/(.*)`)
 )
 
 // Archive API response structure
@@ -118,38 +119,91 @@ func handleConnection(conn net.Conn) {
 
 // Get the target URL from the Wayback Machine
 func getTargetUrl(sourceUrl string) (string, error) {
-	// Default result with direct redirect format
-	result := WaybackURL + TimeTravelDateTime + "id_/" + sourceUrl
+	// Function to query the wayback machine and parse the result
+	queryWayback := func(urlToQuery string) (*ArchiveResponse, error) {
+		if !strings.HasPrefix(urlToQuery, "http") {
+			urlToQuery = "http://" + urlToQuery
+		}
 
-	// Query the WaybackMachine API for archived content
-	apiUrl := "https://archive.org/wayback/available?url=" + sourceUrl + "&timestamp=" + TimeTravelDateTime
-	resp, err := http.Get(apiUrl)
+		apiUrl := "https://archive.org/wayback/available?url=" + urlToQuery + "&timestamp=" + TimeTravelDateTime
+		resp, err := http.Get(apiUrl)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+
+		var apiResult ArchiveResponse
+		if err := json.Unmarshal(body, &apiResult); err != nil {
+			return nil, err
+		}
+		return &apiResult, nil
+	}
+
+	// Helper to process a successful response and build the raw content URL.
+	processSuccessfulResponse := func(result *ArchiveResponse) string {
+		closest := result.ArchivedSnapshots.Closest
+		if !closest.Available {
+			return ""
+		}
+
+		waybackUrl := closest.URL
+		timestamp := closest.Timestamp
+		
+		find := "/" + timestamp + "/"
+		replaceWith := "/" + timestamp + "id_/"
+		
+		finalUrl := strings.Replace(waybackUrl, find, replaceWith, 1)
+
+		if strings.HasPrefix(finalUrl, "http://") {
+			finalUrl = strings.Replace(finalUrl, "http://", "https://", 1)
+		}
+
+		return finalUrl
+	}
+
+	// --- Main Logic ---
+
+	// First attempt with the original URL
+	apiResult, err := queryWayback(sourceUrl)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
+	if finalUrl := processSuccessfulResponse(apiResult); finalUrl != "" {
+		return finalUrl, nil
 	}
 
-	// Parse the JSON response
-	var apiResult ArchiveResponse
-	if err := json.Unmarshal(body, &apiResult); err != nil {
-		return "", err
+	// If the first attempt failed, try adding "www." if it's not already there.
+	isBareDomain := !strings.HasPrefix(sourceUrl, "www.") &&
+					!strings.Contains(sourceUrl, "://www.")
+
+	if isBareDomain {
+		var wwwSourceUrl string
+		if strings.Contains(sourceUrl, "://") {
+			wwwSourceUrl = strings.Replace(sourceUrl, "://", "://www.", 1)
+		} else {
+			wwwSourceUrl = "www." + sourceUrl
+		}
+
+		syslog(fmt.Sprintf("Original URL failed, trying fallback: %s", wwwSourceUrl))
+
+		wwwApiResult, err := queryWayback(wwwSourceUrl)
+		if err != nil {
+			return "", err
+		}
+
+		if finalUrl := processSuccessfulResponse(wwwApiResult); finalUrl != "" {
+			return finalUrl, nil
+		}
 	}
 
-	// Check if we have an archived snapshot
-	if closest := apiResult.ArchivedSnapshots.Closest; closest.Available {
-		availableTimestamp := closest.Timestamp
-		result = WaybackURL + availableTimestamp + "id_/" + sourceUrl
-	} else {
-		// Content is not available in the archive
-		return "", nil
-	}
-
-	return result, nil
+	// If all attempts fail
+	return "", nil
 }
 
 // Process the client request and return the response
@@ -369,7 +423,7 @@ func (e *HTTPError) Error() string {
 // Perform an HTTP request
 func httpRequest(url string) (*http.Response, error) {
 	client := &http.Client{
-		// Don't automatically follow redirects
+		// Don't automatically follow redirects so we can handle them ourselves.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -380,28 +434,39 @@ func httpRequest(url string) (*http.Response, error) {
 		return nil, err
 	}
 
-	// Check for error status codes
+	// Check for a successful status code
 	if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
 		return resp, nil
-	} else if resp.StatusCode == 301 || resp.StatusCode == 302 {
-		// Check if this is an internal wayback machine redirect
+	}
+
+	// Check for a redirect status code
+	if resp.StatusCode == 301 || resp.StatusCode == 302 {
 		location := resp.Header.Get("Location")
+
+		// If the URL we just requested was a special "raw content" URL, always follow the redirect.
+		if strings.Contains(url, "id_/") {
+			syslog(fmt.Sprintf("Following internal wayback redirect from %s to %s", url, location))
+			resp.Body.Close()
+			return httpRequest(location)
+		}
+
+		// Otherwise, handle it as a potential client-side redirect
 		originalSourceUrl := getOriginalUrl(url)
 		originalLocationUrl := getOriginalUrl(location)
 
 		if originalLocationUrl == originalSourceUrl ||
 			originalLocationUrl == originalSourceUrl+"/" ||
 			originalLocationUrl+"/" == originalSourceUrl {
-			// Follow the redirect and return the result
+			// This is an internal redirect within the same site, follow it.
 			resp.Body.Close()
 			return httpRequest(location)
 		}
 
-		// Otherwise, return the redirect for the client to handle
+		// This is a legitimate redirect to a different page, return it to the browser.
 		return resp, nil
 	}
 
-	// Handle error responses
+	// All other status codes are treated as errors
 	defer resp.Body.Close()
 	return nil, &HTTPError{
 		StatusCode: resp.StatusCode,
