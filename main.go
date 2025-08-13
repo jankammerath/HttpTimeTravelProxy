@@ -16,8 +16,8 @@ import (
 
 // Configuration constants
 const (
-	TimeTravelDateTime = "20020605"
-	ProxyServerPort    = 1080
+	TimeTravelDateTime = "19990412"
+	ProxyServerPort    = 8099
 	ProxyServerName    = "HttpTimeTravelProxy/0.1"
 	WaybackURL         = "https://web.archive.org/web/"
 )
